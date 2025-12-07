@@ -1,0 +1,34 @@
+# Trading Bot Requirements
+
+# Exchange and Trading
+ccxt>=4.2.0
+python-kraken-sdk>=2.1.0
+
+# Data Analysis and ML
+pandas>=2.0.0
+numpy>=1.24.0
+scikit-learn>=1.3.0
+ta>=0.11.0
+pandas-ta>=0.3.14b
+
+# Visualization and Monitoring
+matplotlib>=3.7.0
+plotly>=5.14.0
+
+# Configuration and Environment
+python-dotenv>=1.0.0
+pyyaml>=6.0
+
+# Utilities
+requests>=2.31.0
+python-dateutil>=2.8.2
+
+# Logging and Notifications
+coloredlogs>=15.0
+
+# Testing
+pytest>=7.4.0
+pytest-asyncio>=0.21.0
+
+# Performance
+numba>=0.57.0  # JIT compilation for speed
