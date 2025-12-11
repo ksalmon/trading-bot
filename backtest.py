@@ -21,6 +21,7 @@ from bot.exchange import KrakenExchange
 from bot.indicators import TechnicalIndicators
 from bot.strategy_advanced import AdvancedStrategy
 from bot.pair_selector import PairSelector
+from bot.timeframe_analyzer import TimeframeAnalyzer
 from ml.trend_detector import TrendDetector
 
 
@@ -61,7 +62,13 @@ class Backtester:
         # Initialize components
         self.exchange = KrakenExchange(self.logger, dry_run=True)
         self.trend_detector = TrendDetector(self.logger)
-        self.strategy = AdvancedStrategy(self.logger, self.trend_detector, self.exchange)
+        self.timeframe_analyzer = TimeframeAnalyzer(self.logger, self.exchange)
+        self.strategy = AdvancedStrategy(
+            self.logger,
+            self.trend_detector,
+            self.exchange,
+            timeframe_analyzer=self.timeframe_analyzer
+        )
         self.indicators = TechnicalIndicators()
 
         # Backtest settings

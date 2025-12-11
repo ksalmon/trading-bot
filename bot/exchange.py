@@ -188,7 +188,7 @@ class KrakenExchange:
         Args:
             symbol: Trading pair
             amount: Amount to sell
-            stop_price: Stop price
+            stop_price: Stop price (trigger price)
 
         Returns:
             Order info or None if error
@@ -208,6 +208,20 @@ class KrakenExchange:
             stop_price = round(stop_price, 2)
             amount = round(amount, 8)
 
+        # Validate stop price is below current market price for sell stop-loss
+        try:
+            ticker = self.get_ticker(symbol)
+            if ticker:
+                current_price = ticker['last']
+                if stop_price >= current_price:
+                    self.logger.warning(
+                        f"Stop-loss price ${stop_price:.2f} must be below current price "
+                        f"${current_price:.2f} for {symbol}. Adjusting to 1% below current."
+                    )
+                    stop_price = round(current_price * 0.99, price_precision if 'price_precision' in dir() else 2)
+        except Exception as e:
+            self.logger.warning(f"Could not validate stop price against current price: {e}")
+
         if self.dry_run:
             self.logger.info(f"[DRY RUN] Would set stop-loss for {amount} {symbol} at ${stop_price}")
             return {
@@ -222,13 +236,13 @@ class KrakenExchange:
             }
 
         try:
-            # Kraken stop-loss order - use price parameter directly
+            # Kraken stop-loss order using stopPrice parameter for trigger
             order = self.exchange.create_order(
                 symbol=symbol,
                 type='stop-loss',
                 side='sell',
                 amount=amount,
-                price=stop_price
+                params={'stopPrice': stop_price}
             )
             self.logger.info(f"Stop-loss order placed: {amount} {symbol} @ ${stop_price}")
             return order

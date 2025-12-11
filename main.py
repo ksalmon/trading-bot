@@ -6,10 +6,45 @@ Coordinates all components and runs the trading loop.
 import time
 import signal
 import sys
+import fcntl
+import os
 from datetime import datetime
 from typing import Dict, Optional
 
 from config import Config
+
+
+class SingleInstanceLock:
+    """Prevents multiple instances of the bot from running."""
+
+    def __init__(self, lockfile: str):
+        self.lockfile = lockfile
+        self.fp = None
+
+    def acquire(self) -> bool:
+        """Acquire the lock. Returns True if successful, False if another instance is running."""
+        try:
+            self.fp = open(self.lockfile, 'w')
+            fcntl.flock(self.fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.fp.write(str(os.getpid()))
+            self.fp.flush()
+            return True
+        except (IOError, OSError):
+            if self.fp:
+                self.fp.close()
+            return False
+
+    def release(self):
+        """Release the lock."""
+        if self.fp:
+            try:
+                fcntl.flock(self.fp.fileno(), fcntl.LOCK_UN)
+                self.fp.close()
+                os.remove(self.lockfile)
+            except:
+                pass
+
+
 from utils.logger import get_logger
 from utils.notifications import NotificationManager
 from bot.exchange import KrakenExchange
@@ -18,6 +53,9 @@ from bot.risk_manager import RiskManager
 from bot.portfolio import Portfolio
 from bot.indicators import TechnicalIndicators
 from bot.pair_selector import PairSelector
+from bot.timeframe_analyzer import TimeframeAnalyzer
+from bot.kelly_calculator import KellyCalculator
+from bot.funding_rate_analyzer import FundingRateAnalyzer
 from ml.trend_detector import TrendDetector
 
 
@@ -51,11 +89,26 @@ class TradingBot:
         self.portfolio = Portfolio(self.logger)
         self.risk_manager = RiskManager(self.logger, self.notifier)
         self.trend_detector = TrendDetector(self.logger)
-        self.strategy = AdvancedStrategy(self.logger, self.trend_detector, self.exchange)
+
+        # NEW: Initialize advanced analyzers
+        self.timeframe_analyzer = TimeframeAnalyzer(self.logger, self.exchange)
+        self.kelly_calculator = KellyCalculator(self.logger, Config.DATA_DIR)
+        self.funding_analyzer = FundingRateAnalyzer(self.logger, self.exchange)
+
+        # Initialize strategy with new analyzers
+        self.strategy = AdvancedStrategy(
+            self.logger,
+            self.trend_detector,
+            self.exchange,
+            timeframe_analyzer=self.timeframe_analyzer
+        )
         self.pair_selector = PairSelector(self.logger, self.exchange)
 
         # Track highest prices for trailing stops
         self.highest_prices: Dict[str, float] = {}
+
+        # Log Kelly stats on startup
+        self.logger.info(self.kelly_calculator.display_stats())
 
         # Load or train ML model
         self._initialize_ml_model()
@@ -369,7 +422,7 @@ class TradingBot:
 
     def _open_long_position(self, symbol: str, analysis: Dict, account_balance: float):
         """
-        Open a long position.
+        Open a long position with Kelly sizing and funding rate analysis.
 
         Args:
             symbol: Trading pair
@@ -384,12 +437,46 @@ class TradingBot:
             stop_loss_price = entry_price * (1 - stop_loss_pct)
             take_profit_price = entry_price * (1 + stop_loss_pct * Config.TAKE_PROFIT_RATIO)
 
-            # Calculate position size
-            position_size = self.risk_manager.calculate_position_size(
+            # NEW: Check funding rates for overleveraged positions
+            funding_ok, funding_reason, funding_adjustment = self.funding_analyzer.check_funding_for_trade(
+                symbol, side='long'
+            )
+
+            if not funding_ok:
+                self.logger.warning(f"{symbol}: Funding rate check failed - {funding_reason}")
+                return
+
+            # Adjust confidence based on funding rate
+            adjusted_confidence = analysis['confidence'] * funding_adjustment
+
+            self.logger.info(
+                f"{symbol}: Funding rate check - Confidence adjusted {analysis['confidence']:.2f} -> "
+                f"{adjusted_confidence:.2f} ({funding_reason})"
+            )
+
+            # NEW: Calculate position size using Kelly Criterion
+            kelly_position_size = self.kelly_calculator.get_position_size(
+                account_balance=account_balance,
+                entry_price=entry_price,
+                stop_loss_price=stop_loss_price,
+                confidence_multiplier=adjusted_confidence  # Adjust Kelly based on confidence + funding
+            )
+
+            # Also calculate traditional position size for comparison
+            traditional_position_size = self.risk_manager.calculate_position_size(
                 account_balance=account_balance,
                 entry_price=entry_price,
                 stop_loss_price=stop_loss_price,
                 symbol=symbol
+            )
+
+            # Use the more conservative of the two
+            position_size = min(kelly_position_size, traditional_position_size)
+
+            self.logger.info(
+                f"{symbol}: Position sizing - Kelly: {kelly_position_size:.6f}, "
+                f"Traditional: {traditional_position_size:.6f}, "
+                f"Using: {position_size:.6f}"
             )
 
             if position_size == 0:
@@ -457,7 +544,7 @@ class TradingBot:
 
     def _close_position(self, symbol: str, exit_price: float, reason: str):
         """
-        Close a position.
+        Close a position and record trade for Kelly calculation.
 
         Args:
             symbol: Trading pair
@@ -478,6 +565,15 @@ class TradingBot:
                 # Close position in portfolio
                 pnl = self.portfolio.close_position(symbol, exit_price, reason)
 
+                # NEW: Record trade for Kelly Criterion calculation
+                pnl_pct = (exit_price - position.entry_price) / position.entry_price
+                self.kelly_calculator.record_trade(
+                    pnl_pct=pnl_pct,
+                    entry_price=position.entry_price,
+                    exit_price=exit_price,
+                    symbol=symbol
+                )
+
                 # Cancel stop loss order if exists
                 if position.stop_loss_order_id:
                     self.exchange.cancel_order(position.stop_loss_order_id, symbol)
@@ -492,7 +588,7 @@ class TradingBot:
                         'SELL', symbol, position.amount, exit_price, reason
                     )
 
-                self.logger.info(f"{symbol}: Position closed - P&L: ${pnl:.2f}")
+                self.logger.info(f"{symbol}: Position closed - P&L: ${pnl:.2f} ({pnl_pct*100:+.2f}%)")
 
         except Exception as e:
             self.logger.error(f"Error closing position for {symbol}: {e}", exc_info=True)
@@ -578,6 +674,16 @@ class TradingBot:
 
 def main():
     """Main entry point."""
+    # Prevent multiple instances
+    lockfile = str(Config.DATA_DIR / 'trading_bot.lock')
+    lock = SingleInstanceLock(lockfile)
+
+    if not lock.acquire():
+        print("ERROR: Another instance of the trading bot is already running!")
+        print("If you believe this is an error, delete the lock file:")
+        print(f"  rm {lockfile}")
+        sys.exit(1)
+
     try:
         bot = TradingBot()
         bot.start()
@@ -586,6 +692,8 @@ def main():
     except Exception as e:
         print(f"Fatal error: {e}")
         sys.exit(1)
+    finally:
+        lock.release()
 
 
 if __name__ == '__main__':

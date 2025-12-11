@@ -51,6 +51,22 @@ class RiskManager:
             self.circuit_breaker_active = False
             self.logger.info(f"Daily stats reset - Starting balance: ${current_balance:.2f}")
 
+    def reset_circuit_breaker(self, current_balance: float):
+        """
+        Manually reset the circuit breaker if it was triggered by error.
+        Should only be called after verifying the account is in good standing.
+
+        Args:
+            current_balance: Current verified account balance
+        """
+        if current_balance > 0:
+            self.circuit_breaker_active = False
+            self.daily_start_balance = current_balance
+            self.daily_pnl = 0.0
+            self.logger.info(
+                f"Circuit breaker manually reset - Balance: ${current_balance:.2f}"
+            )
+
     def calculate_position_size(
         self,
         account_balance: float,
@@ -158,11 +174,24 @@ class RiskManager:
         if not Config.ENABLE_DAILY_LIMIT:
             return False
 
+        # Guard against invalid balance (API errors return 0)
+        if current_balance <= 0:
+            self.logger.warning("Invalid balance received (0 or negative) - skipping loss limit check")
+            return self.circuit_breaker_active  # Keep current state
+
         self.reset_daily_stats(current_balance)
 
         # Calculate daily P&L
         self.daily_pnl = current_balance - self.daily_start_balance
         daily_loss_pct = self.daily_pnl / self.daily_start_balance if self.daily_start_balance > 0 else 0
+
+        # Guard against unrealistic loss percentages (likely API error)
+        if daily_loss_pct <= -0.5:  # More than 50% loss is likely an error
+            self.logger.warning(
+                f"Unrealistic daily loss detected ({daily_loss_pct:.2%}) - "
+                f"likely API error, skipping circuit breaker trigger"
+            )
+            return self.circuit_breaker_active  # Keep current state
 
         if daily_loss_pct <= -Config.MAX_DAILY_LOSS:
             if not self.circuit_breaker_active:

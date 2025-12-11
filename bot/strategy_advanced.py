@@ -60,31 +60,26 @@ class MarketRegime:
         if volatility > 0.10:  # >10% daily volatility (more suitable for crypto)
             return MarketRegime.HIGH_VOLATILITY, volatility
 
-        if adx > 18:  # Lower threshold for crypto (was 25)
-            # Trend present
-            # Determine direction using EMA alignment (relaxed - only need 2 of 3)
+        if adx > 25:  # Require stronger trend confirmation to avoid false signals
+            # Trend present - require FULL EMA alignment (no partial)
             try:
                 ema9 = float(latest.get('ema_9', 0))
                 ema21 = float(latest.get('ema_21', 0))
                 ema50 = float(latest.get('ema_50', 0))
 
-                # Full alignment
+                # Require full alignment - no partial alignment allowed
                 if ema9 > ema21 > ema50:
                     return MarketRegime.TRENDING_UP, adx / 100
                 elif ema9 < ema21 < ema50:
                     return MarketRegime.TRENDING_DOWN, adx / 100
 
-                # Partial alignment (relaxed for crypto momentum)
-                if ema9 > ema21 and ema9 > ema50:
-                    return MarketRegime.TRENDING_UP, (adx / 100) * 0.7  # Lower confidence
-                elif ema9 < ema21 and ema9 < ema50:
-                    return MarketRegime.TRENDING_DOWN, (adx / 100) * 0.7
+                # Partial alignment is NOT sufficient - treat as ranging
             except:
                 pass
 
             return MarketRegime.RANGING, 0.5
 
-        return MarketRegime.RANGING, 1 - (adx / 18)  # Adjusted for lower threshold
+        return MarketRegime.RANGING, 1 - (adx / 25)  # Adjusted for new threshold
 
 
 class AdvancedStrategy:
@@ -92,7 +87,7 @@ class AdvancedStrategy:
     Professional-grade trading strategy with multiple filters.
     """
 
-    def __init__(self, logger, trend_detector: TrendDetector, exchange=None):
+    def __init__(self, logger, trend_detector: TrendDetector, exchange=None, timeframe_analyzer=None):
         """
         Initialize advanced strategy.
 
@@ -100,11 +95,13 @@ class AdvancedStrategy:
             logger: Logger instance
             trend_detector: ML trend detector
             exchange: Exchange for fetching higher timeframe data
+            timeframe_analyzer: Multi-timeframe analyzer instance
         """
         self.logger = logger
         self.trend_detector = trend_detector
         self.exchange = exchange
         self.indicators = TechnicalIndicators()
+        self.timeframe_analyzer = timeframe_analyzer
 
         # Track correlations
         self.position_symbols: List[str] = []
@@ -223,7 +220,7 @@ class AdvancedStrategy:
         """
         Check RSI is not in extreme territory (avoid buying tops).
 
-        Don't buy when RSI > 70, don't sell when RSI < 30.
+        Don't buy when RSI > 65, don't sell when RSI < 35 (tightened thresholds).
         """
         if 'rsi' not in df.columns or df.empty:
             return True
@@ -235,11 +232,11 @@ class AdvancedStrategy:
                 return True
 
             if side == 'long':
-                # Don't go long if RSI already overbought
-                return rsi < 70
+                # Don't go long if RSI approaching overbought (tightened from 70)
+                return rsi < 65
             else:
-                # Don't go short if RSI already oversold
-                return rsi > 30
+                # Don't go short if RSI approaching oversold (tightened from 30)
+                return rsi > 35
         except:
             return True
 
@@ -403,23 +400,58 @@ class AdvancedStrategy:
             filters_failed.append('Market ranging (not trending up)')
 
         # ============================================
-        # FILTER 2: Higher Timeframe Trend
+        # FILTER 2: Multi-Timeframe Confluence (Enhanced)
         # ============================================
-        htf_trend = self.get_higher_timeframe_trend(symbol, df)
+        if self.timeframe_analyzer:
+            # Use advanced multi-timeframe analysis
+            tf_analysis = self.timeframe_analyzer.analyze_confluence(symbol)
 
-        if regime == MarketRegime.TRENDING_UP and htf_trend == 'down':
-            filters_failed.append('HTF trend is down, 1h trend is up - conflicting')
-            return {
-                'symbol': symbol,
-                'signal': 'HOLD',
-                'confidence': 0.0,
-                'reason': 'Timeframe conflict: 4h downtrend vs 1h uptrend',
-                'filters_passed': filters_passed,
-                'regime': regime
-            }
+            if not tf_analysis['bullish_confluence']:
+                filters_failed.append(f"No timeframe confluence: {tf_analysis['trend_summary']}")
+                return {
+                    'symbol': symbol,
+                    'signal': 'HOLD',
+                    'confidence': 0.0,
+                    'reason': f"Timeframes not aligned: {tf_analysis['trend_summary']}",
+                    'filters_passed': filters_passed,
+                    'regime': regime
+                }
 
-        if htf_trend in ['up', 'unknown']:
-            filters_passed.append(f'HTF Trend: {htf_trend}')
+            # Perfect alignment gets bonus confidence
+            if tf_analysis['perfect_alignment']:
+                filters_passed.append(f"Perfect MTF alignment: {tf_analysis['trend_summary']}")
+                confidence += 0.15  # Bonus for perfect alignment
+            else:
+                filters_passed.append(f"MTF confluence: {tf_analysis['trend_summary']}")
+                confidence += 0.05
+        else:
+            # Fallback to legacy HTF check
+            htf_trend = self.get_higher_timeframe_trend(symbol, df)
+
+            if regime == MarketRegime.TRENDING_UP and htf_trend == 'down':
+                filters_failed.append('HTF trend is down, 1h trend is up - conflicting')
+                return {
+                    'symbol': symbol,
+                    'signal': 'HOLD',
+                    'confidence': 0.0,
+                    'reason': 'Timeframe conflict: 4h downtrend vs 1h uptrend',
+                    'filters_passed': filters_passed,
+                    'regime': regime
+                }
+
+            # Require confirmed HTF uptrend - reject 'unknown' to avoid false entries
+            if htf_trend == 'up':
+                filters_passed.append(f'HTF Trend: {htf_trend}')
+            elif htf_trend == 'unknown':
+                filters_failed.append('HTF Trend: unknown (need confirmation)')
+                return {
+                    'symbol': symbol,
+                    'signal': 'HOLD',
+                    'confidence': 0.0,
+                    'reason': 'HTF trend unknown - waiting for 4h trend confirmation',
+                    'filters_passed': filters_passed,
+                    'regime': regime
+                }
 
         # ============================================
         # FILTER 3: Correlation Check
@@ -520,11 +552,11 @@ class AdvancedStrategy:
 
         # Calculate base confidence based on regime
         base_confidence = 0.3  # Start with base
-        min_filters_required = 4  # Back to 4 for more opportunities
+        min_filters_required = 5  # Increased from 4 to require more confirmations
 
         if regime == MarketRegime.TRENDING_UP:
             base_confidence = 0.5 + regime_confidence * 0.2
-            min_filters_required = 4
+            min_filters_required = 5  # Still require 5 even in uptrend
         elif regime == MarketRegime.RANGING:
             # Don't trade in ranging markets - this was causing most losses
             return {
